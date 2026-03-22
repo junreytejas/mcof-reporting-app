@@ -1,0 +1,196 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper functions for authentication and authorization
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function getUserRole() {
+      return request.auth.token.role;
+    }
+    
+    function isPastor() {
+      return isAuthenticated() && getUserRole() == 'pastor';
+    }
+    
+    function isLeader() {
+      return isAuthenticated() && getUserRole() == 'leader';
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    function isLeaderOfGroup(groupId) {
+      return isAuthenticated() && 
+             get(/databases/$(database)/documents/groups/$(groupId)).data.leaderId == request.auth.uid;
+    }
+    
+    function isValidEmail(email) {
+      return email.matches('.*@.*\\..*');
+    }
+    
+    function isValidRole(role) {
+      return role in ['pastor', 'leader'];
+    }
+    
+    function isValidGroupType(type) {
+      return type in [
+        'Discipleship Group', 
+        'Faith Group', 
+        'Vibes', 
+        'Iron Men', 
+        'Women\'s', 
+        'Couples', 
+        'Forevermore', 
+        'Youth', 
+        'Other'
+      ];
+    }
+    
+    function isValidActivityType(type) {
+      return type in ['Faith Building', 'Community Building', 'Ministry Development'];
+    }
+    
+    function isValidResourceType(type) {
+      return type in ['document', 'video', 'image', 'other'];
+    }
+
+    // Users collection rules
+    match /users/{userId} {
+      // Allow read access:
+      // - Pastors can read all users
+      // - Leaders can read their own profile and other leaders
+      // - Users can read their own profile
+      allow read: if isPastor() || 
+                     (isLeader() && (isOwner(userId) || resource.data.role == 'leader')) ||
+                     isOwner(userId);
+      
+      // Allow create access:
+      // - Pastors can create leader accounts
+      // - System can create accounts during Firebase Auth signup
+      allow create: if (isPastor() && 
+                        request.resource.data.role == 'leader' &&
+                        isValidEmail(request.resource.data.email) &&
+                        request.resource.data.createdBy == request.auth.uid) ||
+                       (isOwner(userId) && 
+                        isValidRole(request.resource.data.role) &&
+                        request.resource.data.keys().hasAll(['name', 'email', 'role', 'createdAt']));
+      
+      // Allow update access:
+      // - Users can update their own profile (except role)
+      // - Pastors can update leader profiles
+      allow update: if (isOwner(userId) && 
+                        !('role' in request.resource.data.diff(resource.data).affectedKeys())) ||
+                       (isPastor() && resource.data.role == 'leader');
+      
+      // Allow delete access:
+      // - Pastors can delete leader accounts
+      allow delete: if isPastor() && resource.data.role == 'leader';
+    }
+
+    // Groups collection rules
+    match /groups/{groupId} {
+      // Allow read access:
+      // - Pastors can read all groups
+      // - Leaders can read groups they lead
+      allow read: if isPastor() || isLeaderOfGroup(groupId);
+      
+      // Allow create access:
+      // - Leaders can create groups for themselves
+      // - Pastors can create groups for any leader
+      allow create: if (isLeader() && 
+                        request.resource.data.leaderId == request.auth.uid &&
+                        isValidGroupType(request.resource.data.type) &&
+                        request.resource.data.totalMembers > 0) ||
+                       (isPastor() && 
+                        isValidGroupType(request.resource.data.type) &&
+                        request.resource.data.totalMembers > 0);
+      
+      // Allow update access:
+      // - Leaders can update their own groups
+      // - Pastors can update any group
+      // - Cannot change leaderId after creation
+      allow update: if (isLeaderOfGroup(groupId) || isPastor()) && 
+                       request.resource.data.leaderId == resource.data.leaderId &&
+                       isValidGroupType(request.resource.data.type) &&
+                       request.resource.data.totalMembers > 0;
+      
+      // Allow delete access:
+      // - Leaders can delete their own groups
+      // - Pastors can delete any group
+      allow delete: if isLeaderOfGroup(groupId) || isPastor();
+    }
+
+    // Reports collection rules
+    match /reports/{reportId} {
+      // Allow read access:
+      // - Pastors can read all reports
+      // - Leaders can read reports for their groups
+      allow read: if isPastor() || 
+                     (isLeader() && resource.data.leaderId == request.auth.uid);
+      
+      // Allow create access:
+      // - Leaders can create reports for their groups
+      allow create: if isLeader() && 
+                       request.resource.data.leaderId == request.auth.uid &&
+                       isLeaderOfGroup(request.resource.data.groupId) &&
+                       isValidActivityType(request.resource.data.activityType) &&
+                       request.resource.data.totalRegularAttendees >= 0 &&
+                       request.resource.data.totalNewAttendees >= 0;
+      
+      // Allow update access:
+      // - Leaders can update their own reports
+      // - Pastors can update any report
+      // - Cannot change groupId or leaderId after creation
+      allow update: if ((isLeader() && resource.data.leaderId == request.auth.uid) || isPastor()) &&
+                       request.resource.data.leaderId == resource.data.leaderId &&
+                       request.resource.data.groupId == resource.data.groupId &&
+                       isValidActivityType(request.resource.data.activityType);
+      
+      // Allow delete access:
+      // - Leaders can delete their own reports
+      // - Pastors can delete any report
+      allow delete: if (isLeader() && resource.data.leaderId == request.auth.uid) || 
+                       isPastor();
+    }
+
+    // Resources collection rules
+    match /resources/{resourceId} {
+      // Allow read access:
+      // - All authenticated users can read resources
+      allow read: if isAuthenticated();
+      
+      // Allow create access:
+      // - Pastors can create resources
+      allow create: if isPastor() && 
+                       isValidResourceType(request.resource.data.type) &&
+                       request.resource.data.resourceLink.matches('https://.*');
+      
+      // Allow update access:
+      // - Pastors can update any resource
+      // - Resource creators can update their own resources
+      allow update: if isPastor() || 
+                       (isAuthenticated() && 
+                        'uploadedBy' in resource.data && 
+                        resource.data.uploadedBy == request.auth.uid);
+      
+      // Allow delete access:
+      // - Pastors can delete any resource
+      // - Resource creators can delete their own resources
+      allow delete: if isPastor() || 
+                       (isAuthenticated() && 
+                        'uploadedBy' in resource.data && 
+                        resource.data.uploadedBy == request.auth.uid);
+    }
+
+    // System collections (for app metadata, settings, etc.)
+    match /system/{document} {
+      // Only pastors can read/write system documents
+      allow read, write: if isPastor();
+    }
+  }
+}

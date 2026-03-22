@@ -1,0 +1,104 @@
+rules_version = '2';
+
+// Firebase Storage rules for file uploads
+service firebase.storage {
+  match /b/{bucket}/o {
+    
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function getUserRole() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role;
+    }
+    
+    function isPastor() {
+      return isAuthenticated() && getUserRole() == 'pastor';
+    }
+    
+    function isLeader() {
+      return isAuthenticated() && getUserRole() == 'leader';
+    }
+    
+    function isValidImageType() {
+      return request.resource.contentType.matches('image/.*');
+    }
+    
+    function isValidDocumentType() {
+      return request.resource.contentType in [
+        'application/pdf',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'text/plain'
+      ];
+    }
+    
+    function isValidFileSize() {
+      return request.resource.size < 10 * 1024 * 1024; // 10MB limit
+    }
+
+    // Fellowship photos uploaded by leaders
+    match /fellowship-photos/{userId}/{fileName} {
+      // Leaders can upload photos for their reports
+      allow read: if isAuthenticated();
+      allow write: if isLeader() && 
+                      request.auth.uid == userId &&
+                      isValidImageType() &&
+                      isValidFileSize();
+      allow delete: if isLeader() && request.auth.uid == userId;
+    }
+
+    // Resource files uploaded by pastors
+    match /resources/{category}/{fileName} {
+      // All authenticated users can read resources
+      allow read: if isAuthenticated();
+      
+      // Only pastors can upload resources
+      allow write: if isPastor() && 
+                      (isValidImageType() || isValidDocumentType()) &&
+                      isValidFileSize();
+      
+      // Only pastors can delete resources
+      allow delete: if isPastor();
+    }
+
+    // Profile pictures
+    match /profile-pictures/{userId}/{fileName} {
+      // Users can read their own profile pictures, pastors can read all
+      allow read: if isAuthenticated() && 
+                     (request.auth.uid == userId || isPastor());
+      
+      // Users can upload their own profile pictures
+      allow write: if isAuthenticated() && 
+                      request.auth.uid == userId &&
+                      isValidImageType() &&
+                      request.resource.size < 2 * 1024 * 1024; // 2MB limit for profile pics
+      
+      // Users can delete their own profile pictures
+      allow delete: if isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Group photos
+    match /group-photos/{groupId}/{fileName} {
+      // All authenticated users can read group photos
+      allow read: if isAuthenticated();
+      
+      // Group leaders can upload photos for their groups
+      allow write: if isLeader() && 
+                      firestore.get(/databases/(default)/documents/groups/$(groupId)).data.leaderId == request.auth.uid &&
+                      isValidImageType() &&
+                      isValidFileSize();
+      
+      // Group leaders and pastors can delete group photos
+      allow delete: if isPastor() || 
+                       (isLeader() && 
+                        firestore.get(/databases/(default)/documents/groups/$(groupId)).data.leaderId == request.auth.uid);
+    }
+
+    // Backup files (pastors only)
+    match /backups/{fileName} {
+      allow read, write, delete: if isPastor();
+    }
+  }
+}
